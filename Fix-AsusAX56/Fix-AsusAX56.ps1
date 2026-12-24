@@ -17,6 +17,7 @@
                   реестра устройства. Перед удалением делает бэкап в папку на рабочем столе.
       Install     устанавливает драйвер из INF-файла, указанного в -InfPath.
       All         CleanDriver -> Install -> Tune.
+      Monitor     следит за адаптером и пишет CSV: момент, когда пропал USB / пропал IP / пропал пинг.
       Restore     возвращает энергосбережение USB/PCIe в исходное состояние,
                   включает быстрый запуск и восстанавливает параметры адаптера из бэкапа.
 
@@ -24,10 +25,16 @@
     что сделал бы. Это защита от случайного запуска.
 
 .PARAMETER Action
-    Report | Tune | CleanDriver | Install | All | Restore
+    Report | Tune | CleanDriver | Install | All | Monitor | Restore
 
 .PARAMETER InfPath
     Путь к INF-файлу драйвера ASUS (например C:\AX56\netrtwlanu6.inf). Нужен для Install/All.
+
+.PARAMETER IntervalSec
+    Только для Monitor: интервал опроса в секундах (по умолчанию 5).
+
+.PARAMETER Minutes
+    Только для Monitor: остановиться через N минут (0 = работать до Ctrl+C).
 
 .PARAMETER Force
     Реально применять изменения. Без него — режим "примерь на себя" (dry-run).
@@ -44,7 +51,19 @@
     powershell -ExecutionPolicy Bypass -File .\Fix-AsusAX56.ps1 -Action All -InfPath 'C:\AX56\netrtwlanu6.inf' -Force
     Полный цикл: снести старый драйвер, поставить новый, применить настройки.
 
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\Fix-AsusAX56.ps1 -Action Monitor -Minutes 120
+    Два часа писать в CSV на рабочем столе: пропадал ли USB, пропадал ли IP, был ли пинг с шлюзом и с интернетом.
+
 .NOTES
+    Версия 1.1 (2026-12-24):
+      - определение устройства переведено на Win32_PnPEntity (Get-PnpDevice в PS 5.1 отдавал пустой список);
+      - чтение USB suspend / PCIe ASPM: добавлен разбор вывода powercfg, если значения не переопределены в реестре;
+      - параметры Realtek: поддержка HLDiffForAdaptivity (двойная "f") и многозначных значений (System.String[]);
+      - события Kernel-PnP: окно 400 дней, ID 400/411/442/443, разбивка по месяцам;
+      - в отчёте печатается версия каждого пакета oem*.inf и предупреждение о дубликатах;
+      - добавлен режим Monitor (живой лог обрывов в CSV).
+
     Автор: Arena.ai Agent Mode. Лицензия: MIT.
     Перед запуском закройте все лишние программы: при CleanDriver адаптер пропадёт из системы
     до перезагрузки (или до установки нового драйвера).
@@ -52,10 +71,14 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('Report', 'Tune', 'CleanDriver', 'Install', 'All', 'Restore')]
+    [ValidateSet('Report', 'Tune', 'CleanDriver', 'Install', 'All', 'Restore', 'Monitor')]
     [string]$Action = 'Report',
 
     [string]$InfPath,
+
+    [int]$IntervalSec = 5,
+
+    [int]$Minutes = 0,
 
     [switch]$Force
 )
@@ -120,11 +143,41 @@ function Test-Administrator {
 
 function Get-AX56Device {
     param([switch]$IncludeAbsent)
+    $res = @()
+    # 1) WMI: в Windows PowerShell 5.1 работает надёжнее, чем Get-PnpDevice
+    try {
+        $cim = @(Get-CimInstance -ClassName Win32_PnPEntity -ErrorAction Stop |
+            Where-Object { $_.PNPDeviceID -like "*$($script:DevPattern)*" })
+        foreach ($c in $cim) {
+            $res += [pscustomobject]@{
+                InstanceId = $c.PNPDeviceID
+                Name       = $c.Name
+                Status     = $c.Status
+                Problem    = $c.ConfigManagerErrorCode
+                Source     = 'WMI'
+            }
+        }
+    } catch { }
+    # 2) PnPDevice: добавляет записи отсутствующих устройств ("призраки")
     try {
         $splat = @{ ErrorAction = 'SilentlyContinue' }
         if ($IncludeAbsent) { $splat['PresentOnly'] = $false }
-        Get-PnpDevice @splat | Where-Object { $_.InstanceId -like "*$($script:DevPattern)*" }
-    } catch { @() }
+        $pnp = @(Get-PnpDevice @splat | Where-Object { $_.InstanceId -like "*$($script:DevPattern)*" })
+        foreach ($item in $pnp) {
+            $known = $false
+            foreach ($r in $res) { if ($r.InstanceId -eq $item.InstanceId) { $known = $true } }
+            if (-not $known) {
+                $res += [pscustomobject]@{
+                    InstanceId = $item.InstanceId
+                    Name       = $item.FriendlyName
+                    Status     = $item.Status
+                    Problem    = $null
+                    Source     = 'PnpDevice'
+                }
+            }
+        }
+    } catch { }
+    return $res
 }
 
 function Get-DeviceProp {
@@ -138,12 +191,32 @@ function Get-DeviceProp {
 
 function Get-PowerIndex {
     param([string]$SubGroup, [string]$Setting)
+    $ac = $null
+    $dc = $null
+    # 1) прямое чтение активной схемы из реестра (значения есть, только если их переопределяли)
     try {
         $active = (Get-ItemProperty -Path $script:PowerKeys -Name 'ActivePowerScheme' -ErrorAction Stop).ActivePowerScheme
         $path = Join-Path $script:PowerKeys "$active\$SubGroup\$Setting"
         $v = Get-ItemProperty -Path $path -ErrorAction Stop
-        return [pscustomobject]@{ AC = $v.ACSettingIndex; DC = $v.DCSettingIndex; Scheme = $active }
-    } catch { return $null }
+        $ac = $v.ACSettingIndex
+        $dc = $v.DCSettingIndex
+    } catch { }
+    # 2) иначе спрашиваем powercfg и берём первые два индекса (сначала AC, потом DC)
+    if ($null -eq $ac -and $null -eq $dc) {
+        try {
+            $out = & powercfg.exe /query SCHEME_CURRENT $SubGroup $Setting 2>$null
+            $hex = @()
+            foreach ($line in $out) {
+                if ($line -match '(?i)index|индекс') {
+                    if ($line -match '0x([0-9a-fA-F]{1,8})') { $hex += [Convert]::ToInt32($Matches[1], 16) }
+                }
+            }
+            if ($hex.Count -ge 1) { $ac = $hex[0] }
+            if ($hex.Count -ge 2) { $dc = $hex[1] }
+        } catch { }
+    }
+    if ($null -eq $ac -and $null -eq $dc) { return $null }
+    return [pscustomobject]@{ AC = $ac; DC = $dc }
 }
 
 function Format-PowerIndex {
@@ -151,6 +224,16 @@ function Format-PowerIndex {
     if ($null -eq $Index) { return 'н/д (параметр не найден)' }
     if ($Index -ge 0 -and $Index -lt $Labels.Count) { return $Labels[$Index] }
     return "значение $Index"
+}
+
+function Get-AdvancedScalar {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [array]) {
+        if ($Value.Count -eq 0) { return $null }
+        return $Value[0]
+    }
+    return $Value
 }
 
 # ----------------------------------------------------------------------------
@@ -173,21 +256,25 @@ function Invoke-Report {
     Write-Rule 'Устройство ASUS USB-AX56'
 
     $devs = @(Get-AX56Device -IncludeAbsent)
-    if ($devs.Count -eq 0) {
+    $naProbe = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.PnPDeviceID -like "*$($script:DevPattern)*" }
+    if ($devs.Count -eq 0 -and -not $naProbe) {
         Write-Log 'Устройство с ID VID_0B05&PID_1997 в системе не найдено. Вставлен ли адаптер?' 'WARN'
     }
     foreach ($d in $devs) {
-        Write-Log ("[{0}] {1}" -f $d.Status, $d.InstanceId)
+        Write-Log ("[{0}] {1}  (источник: {2})" -f $d.Status, $d.InstanceId, $d.Source)
         $ver  = Get-DeviceProp -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverVersion'
         $date = Get-DeviceProp -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverDate'
         $inf  = Get-DeviceProp -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath'
         $loc  = Get-DeviceProp -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_LocationInfo'
-        $prob = Get-DeviceProp -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode'
+        $prob = $d.Problem
+        if ($null -eq $prob) { $prob = Get-DeviceProp -InstanceId $d.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' }
+        if (-not $ver -and $naProbe) { $ver = $naProbe.DriverVersion; $date = $naProbe.DriverDate }
         Write-Log ("    драйвер: {0} от {1}" -f $ver, $date)
         Write-Log ("    INF: {0}" -f $inf)
         Write-Log ("    размещение: {0}" -f $loc)
+        Write-Log ("    код ошибки ConfigManager: {0}" -f $prob)
         if ($null -ne $prob -and "$prob" -ne '0' -and "$prob" -ne 'CM_PROB_NONE') {
-            Write-Log ("    КОД ПРОБЛЕМЫ: {0} — драйвер не стартует" -f $prob) 'ERR'
+            Write-Log ("    КОД ПРОБЛЕМЫ {0} — драйвер не стартовал" -f $prob) 'ERR'
         }
         if ($ver -and "$ver" -match '^5001\.0\.13\.') {
             Write-Log '    Это первая, самая старая сборка драйвера (2021 г.). У ASUS есть 5001.0.15.110 (2022 г.).' 'WARN'
@@ -197,28 +284,32 @@ function Invoke-Report {
         }
     }
 
-    Write-Rule 'События Kernel-PnP 411 (проблема с запуском устройства)'
+    Write-Rule 'События Kernel-PnP по этому устройству (за 400 дней)'
     $events = @()
+    $days = 400
     try {
-        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-PnP'; Id = 411; StartTime = (Get-Date).AddDays(-60) } -ErrorAction Stop |
-            Where-Object { $_.Message -match [regex]::Escape($script:DevPattern) })
+        $all = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = @(400, 411, 442, 443); StartTime = (Get-Date).AddDays(-$days) } -ErrorAction Stop)
+        $events = @($all | Where-Object { $_.Message -match [regex]::Escape($script:DevPattern) })
     } catch {
-        try {
-            $events = @(Get-WinEvent -LogName System -MaxEvents 3000 -ErrorAction Stop |
-                Where-Object { $_.Id -eq 411 -and $_.Message -match [regex]::Escape($script:DevPattern) })
-        } catch { Write-Log 'Не удалось прочитать журнал System' 'WARN' }
+        Write-Log 'Не удалось прочитать журнал System (нужны права администратора).' 'WARN'
     }
     if ($events.Count -eq 0) {
-        Write-Log 'За 60 дней событий 411 по этому устройству нет.' 'OK'
+        Write-Log ("За {0} дней событий по этому устройству нет — сбоев 'драйвер не стартовал' давно не было." -f $days) 'OK'
+        Write-Log 'Текущий симптом ловится так: -Action Monitor (пишет CSV с отметками обрывов).'
     } else {
-        Write-Log ("Найдено событий за 60 дней: {0}" -f $events.Count) 'ERR'
-        $events | Select-Object -First 8 | ForEach-Object {
+        Write-Log ("Найдено событий за {0} дней: {1}" -f $days, $events.Count) 'ERR'
+        $cnt411 = @($events | Where-Object { $_.Id -eq 411 }).Count
+        Write-Log ("    из них 411 (драйвер не запустился): {0}" -f $cnt411)
+        $events | Group-Object { $_.TimeCreated.ToString('yyyy-MM') } | Sort-Object Name | ForEach-Object {
+            Write-Log ("    {0}: {1}" -f $_.Name, $_.Count)
+        }
+        $events | Sort-Object TimeCreated -Descending | Select-Object -First 6 | ForEach-Object {
             $msg = ($_.Message -split "`r?`n")[0]
-            Write-Log ("    {0:yyyy-MM-dd HH:mm} — {1}" -f $_.TimeCreated, $msg)
+            Write-Log ("    {0:yyyy-MM-dd HH:mm} [{1}] {2}" -f $_.TimeCreated, $_.Id, $msg)
         }
         $last = ($events | Sort-Object TimeCreated -Descending | Select-Object -First 1)
         $gap = ((Get-Date) - $last.TimeCreated).TotalDays
-        Write-Log ("Последний сбой: {0:yyyy-MM-dd HH:mm} ({1:N1} дн. назад)" -f $last.TimeCreated, $gap)
+        Write-Log ("Последний сбой: {0:yyyy-MM-dd HH:mm} ({1:N0} дн. назад)" -f $last.TimeCreated, $gap)
     }
 
     Write-Rule 'Энергосбережение'
@@ -247,9 +338,15 @@ function Invoke-Report {
 
     Write-Rule 'Пакеты драйверов Realtek в системе'
     $found = @(Find-AX56DriverPackage)
-    if ($found.Count -eq 0) { Write-Log 'oem*.inf с этим устройством не найдены.'
+    if ($found.Count -eq 0) {
+        Write-Log 'oem*.inf с этим устройством не найдены.'
     } else {
-        foreach ($f in $found) { Write-Log ("    {0}  ({1})" -f $f.Name, $f.FullName) }
+        foreach ($f in $found) {
+            Write-Log ("    {0}  версия {1}" -f $f.Name, $f.Version)
+        }
+        if ($found.Count -gt 1) {
+            Write-Log ("Пакетов {0} на одно устройство — это и есть причина 'неоднозначного совпадения устройства'. Нужен -Action CleanDriver." -f $found.Count) 'ERR'
+        }
     }
 
     Write-Rule 'Параметры адаптера (Дополнительно)'
@@ -261,7 +358,7 @@ function Invoke-Report {
         try {
             Get-NetAdapterAdvancedProperty -Name $na.Name -ErrorAction Stop |
                 Sort-Object RegistryKeyword |
-                ForEach-Object { Write-Log ("    {0,-28} = {1}" -f $_.RegistryKeyword, $_.RegistryValue) }
+                ForEach-Object { Write-Log ("    {0,-26} = {1}" -f $_.RegistryKeyword, (Get-AdvancedScalar $_.RegistryValue)) }
         } catch { Write-Log 'Не удалось прочитать дополнительные параметры' 'WARN' }
     }
 
@@ -308,7 +405,7 @@ function Save-TuneState {
     if ($na) {
         try {
             Get-NetAdapterAdvancedProperty -Name $na.Name -ErrorAction Stop | ForEach-Object {
-                $adv[$_.RegistryKeyword] = $_.RegistryValue
+                $adv[$_.RegistryKeyword] = (Get-AdvancedScalar $_.RegistryValue)
             }
         } catch { }
     }
@@ -396,37 +493,46 @@ function Invoke-Tune {
         return
     }
 
-    # 1) Известный воркэраунд от постоянных переподключений
-    $hl = $props | Where-Object { $_.RegistryKeyword -eq 'HLDiforAdaptivity' }
-    if ($hl) {
-        if (-not $Force) { Write-Log '[dry-run] HLDiforAdaptivity = 9' }
-        else {
+    # 1) Известный воркэраунд от постоянных переподключений (в разных драйверах пишется по-разному)
+    $hlName = $null
+    foreach ($cand in @('HLDiffForAdaptivity', 'HLDiforAdaptivity')) {
+        foreach ($pr in $props) { if ($pr.RegistryKeyword -eq $cand) { $hlName = $cand } }
+        if ($hlName) { break }
+    }
+    if ($hlName) {
+        $hlCur = $null
+        foreach ($pr in $props) { if ($pr.RegistryKeyword -eq $hlName) { $hlCur = Get-AdvancedScalar $pr.RegistryValue } }
+        if (-not $Force) {
+            Write-Log ("[dry-run] {0}: {1} -> 9" -f $hlName, $hlCur)
+        } else {
             try {
-                Set-NetAdapterAdvancedProperty -Name $na.Name -RegistryKeyword 'HLDiforAdaptivity' -RegistryValue 9 -NoRestart -ErrorAction Stop
-                Write-Log 'HLDiforAdaptivity = 9 (воркэраунд от обрывов)' 'OK'
-            } catch { Write-Log ("HLDiforAdaptivity: {0}" -f $_.Exception.Message) 'ERR' }
+                Set-NetAdapterAdvancedProperty -Name $na.Name -RegistryKeyword $hlName -RegistryValue 9 -NoRestart -ErrorAction Stop
+                Write-Log ("{0}: {1} -> 9 (воркэраунд от обрывов)" -f $hlName, $hlCur) 'OK'
+            } catch { Write-Log ("{0}: {1}" -f $hlName, $_.Exception.Message) 'ERR' }
         }
     } else {
-        Write-Log 'Параметр HLDiforAdaptivity у этой версии драйвера отсутствует — пропускаю.' 'WARN'
+        Write-Log 'Параметра HLDi*ForAdaptivity в этом драйвере нет — пропускаю.' 'WARN'
     }
 
     # 2) Энергосбережение / EEE / U-APSD -> 0, если такие ключи есть и значение числовое
     $powerish = $props | Where-Object { $_.RegistryKeyword -match '(?i)power|eee|green|uapsd|saving' }
     if (-not $powerish) { Write-Log 'Параметров энергосбережения в драйвере не найдено.' }
     foreach ($p in $powerish) {
-        if ("$($p.RegistryValue)" -match '^-?\d+$' -and [int]$p.RegistryValue -eq 0) {
+        $cur = Get-AdvancedScalar $p.RegistryValue
+        if ("$cur" -notmatch '^-?\d+$') {
+            Write-Log ("{0} = {1} — не числовое, не трогаю" -f $p.RegistryKeyword, $cur)
+            continue
+        }
+        if ([int]$cur -eq 0) {
             Write-Log ("{0} уже 0" -f $p.RegistryKeyword) 'OK'
             continue
         }
-        if ("$($p.RegistryValue)" -notmatch '^-?\d+$') {
-            Write-Log ("{0} = {1} — не числовое, не трогаю" -f $p.RegistryKeyword, $p.RegistryValue)
-            continue
-        }
-        if (-not $Force) { Write-Log ("[dry-run] {0}: {1} -> 0" -f $p.RegistryKeyword, $p.RegistryValue) }
-        else {
+        if (-not $Force) {
+            Write-Log ("[dry-run] {0}: {1} -> 0" -f $p.RegistryKeyword, $cur)
+        } else {
             try {
                 Set-NetAdapterAdvancedProperty -Name $na.Name -RegistryKeyword $p.RegistryKeyword -RegistryValue 0 -NoRestart -ErrorAction Stop
-                Write-Log ("{0}: {1} -> 0" -f $p.RegistryKeyword, $p.RegistryValue) 'OK'
+                Write-Log ("{0}: {1} -> 0" -f $p.RegistryKeyword, $cur) 'OK'
             } catch { Write-Log ("{0}: {1}" -f $p.RegistryKeyword, $_.Exception.Message) 'ERR' }
         }
     }
@@ -616,6 +722,66 @@ function Invoke-Restore {
 }
 
 # ----------------------------------------------------------------------------
+# Monitor: живое наблюдение за обрывами
+# ----------------------------------------------------------------------------
+function Invoke-Monitor {
+    param([int]$IntervalSec = 5, [int]$Minutes = 0)
+
+    Write-Rule 'MONITOR: наблюдение за адаптером'
+    $desktopDir = [Environment]::GetFolderPath('Desktop')
+    if ([string]::IsNullOrWhiteSpace($desktopDir)) { $desktopDir = $env:TEMP }
+    $csv = Join-Path $desktopDir ("AX56-monitor-{0:yyyy-MM-dd_HH-mm}.csv" -f (Get-Date))
+    'time;present;status;problem;ipv4;gateway;ping_gw;ping_inet' | Set-Content -LiteralPath $csv -Encoding UTF8
+    Write-Log ("Пишу в: {0}" -f $csv)
+    Write-Log 'Остановить: Ctrl+C. Колонка present=False = адаптер пропал с USB.'
+    if ($Minutes -gt 0) { Write-Log ("Автостоп через {0} мин." -f $Minutes) }
+
+    $deadline = (Get-Date).AddMinutes($Minutes)
+    $prevPresent = $null
+    while ($true) {
+        if ($Minutes -gt 0 -and (Get-Date) -gt $deadline) { break }
+
+        $dev = @(Get-AX56Device)
+        $present = ($dev.Count -gt 0)
+        $status = ''
+        $problem = ''
+        if ($present) {
+            $status = $dev[0].Status
+            $problem = $dev[0].Problem
+        }
+        if ($null -ne $prevPresent -and $prevPresent -ne $present) {
+            Write-Log ("ИЗМЕНЕНИЕ: было present={0}, стало present={1}" -f $prevPresent, $present) 'ERR'
+        }
+        $prevPresent = $present
+
+        $ip = ''
+        $gw = ''
+        $naNow = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.PnPDeviceID -like "*$($script:DevPattern)*" }
+        if ($naNow) {
+            try {
+                $ipa = Get-NetIPAddress -InterfaceIndex $naNow.ifIndex -AddressFamily IPv4 -ErrorAction Stop | Select-Object -First 1
+                if ($ipa) { $ip = $ipa.IPAddress }
+            } catch { }
+            try {
+                $rt = Get-NetRoute -InterfaceIndex $naNow.ifIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | Select-Object -First 1
+                if ($rt) { $gw = $rt.NextHop }
+            } catch { }
+        }
+
+        $pingGw = ''
+        if ($gw) { $pingGw = (Test-Connection -ComputerName $gw -Count 1 -Quiet -ErrorAction SilentlyContinue) }
+        $pingInet = (Test-Connection -ComputerName '8.8.8.8' -Count 1 -Quiet -ErrorAction SilentlyContinue)
+
+        $row = '{0:yyyy-MM-dd HH:mm:ss};{1};{2};{3};{4};{5};{6};{7}' -f (Get-Date), $present, $status, $problem, $ip, $gw, $pingGw, $pingInet
+        Add-Content -LiteralPath $csv -Value $row -Encoding UTF8
+        Write-Log $row
+
+        Start-Sleep -Seconds $IntervalSec
+    }
+    Write-Log ("Наблюдение завершено. Файл: {0}" -f $csv) 'OK'
+}
+
+# ----------------------------------------------------------------------------
 # Точка входа
 # ----------------------------------------------------------------------------
 Write-Rule ("ASUS USB-AX56 Fix. Режим: {0}" -f $Action)
@@ -631,6 +797,7 @@ switch ($Action) {
     'Install'     { Invoke-Install }
     'All'         { Invoke-CleanDriver; Invoke-Install; Invoke-Tune }
     'Restore'     { Invoke-Restore }
+    'Monitor'     { Invoke-Monitor -IntervalSec $IntervalSec -Minutes $Minutes }
 }
 
 Write-Host ''
