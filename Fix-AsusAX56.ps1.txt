@@ -64,6 +64,9 @@
       - в отчёте печатается версия каждого пакета oem*.inf и предупреждение о дубликатах;
       - добавлен режим Monitor (живой лог обрывов в CSV).
 
+    Версия 1.2 (2026-12-24):
+      - самоподъём прав перенесён внутрь сценария (Start.cmd больше не ломался на пустых аргументах).
+
     Автор: Arena.ai Agent Mode. Лицензия: MIT.
     Перед запуском закройте все лишние программы: при CleanDriver адаптер пропадёт из системы
     до перезагрузки (или до установки нового драйвера).
@@ -784,6 +787,26 @@ function Invoke-Monitor {
 # ----------------------------------------------------------------------------
 # Точка входа
 # ----------------------------------------------------------------------------
+# --- Самоподъём прав: если нужен администратор и его нет, перезапускаемся через UAC ---
+if ($Action -ne 'Report' -and -not (Test-Administrator)) {
+    Write-Host 'Нужны права администратора — перезапускаю сценарий с повышением прав (UAC)…' -ForegroundColor Yellow
+    $cmdLine = '-NoProfile -ExecutionPolicy Bypass -NoExit -File "{0}" -Action {1}' -f $PSCommandPath, $Action
+    if ($PSBoundParameters.ContainsKey('InfPath') -and -not [string]::IsNullOrWhiteSpace($InfPath)) {
+        $cmdLine += ' -InfPath "{0}"' -f $InfPath
+    }
+    if ($Action -eq 'Monitor') {
+        $cmdLine += ' -IntervalSec {0} -Minutes {1}' -f $IntervalSec, $Minutes
+    }
+    if ($Force) { $cmdLine += ' -Force' }
+    try {
+        Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $cmdLine
+    } catch {
+        Write-Host 'Не удалось повысить права автоматически. Откройте терминал от имени администратора и выполните:' -ForegroundColor Red
+        Write-Host $cmdLine -ForegroundColor DarkGray
+    }
+    return
+}
+
 Write-Rule ("ASUS USB-AX56 Fix. Режим: {0}" -f $Action)
 Write-Log ("Лог: {0}" -f $script:LogFile)
 if (-not $Force -and $Action -ne 'Report') {
