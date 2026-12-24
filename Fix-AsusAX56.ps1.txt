@@ -18,6 +18,7 @@
       Install     устанавливает драйвер из INF-файла, указанного в -InfPath.
       All         CleanDriver -> Install -> Tune.
       Monitor     следит за адаптером и пишет CSV: момент, когда пропал USB / пропал IP / пропал пинг.
+      Bench       замер: скорость линка, сигнал, канал, пинг до роутера и до интернета, джиттер, потери.
       Restore     возвращает энергосбережение USB/PCIe в исходное состояние,
                   включает быстрый запуск и восстанавливает параметры адаптера из бэкапа.
 
@@ -25,13 +26,16 @@
     что сделал бы. Это защита от случайного запуска.
 
 .PARAMETER Action
-    Report | Tune | CleanDriver | Install | All | Monitor | Restore
+    Report | Tune | CleanDriver | Install | All | Monitor | Bench | Restore
 
 .PARAMETER InfPath
     Путь к INF-файлу драйвера ASUS (например C:\AX56\netrtwlanu6.inf). Нужен для Install/All.
 
 .PARAMETER IntervalSec
     Только для Monitor: интервал опроса в секундах (по умолчанию 5).
+
+.PARAMETER Count
+    Только для Bench: сколько пакетов пинговать на каждую цель (по умолчанию 30).
 
 .PARAMETER Minutes
     Только для Monitor: остановиться через N минут (0 = работать до Ctrl+C).
@@ -74,6 +78,9 @@
     Версия 1.4 (2026-12-24):
       - если Get-WinEvent -FilterHashtable падает, журнал читается запасным способом (перебор событий).
 
+    Версия 1.5 (2026-12-24):
+      - добавлен режим Bench: скорость линка, сигнал, канал, пинг шлюза и 1.1.1.1, джиттер, потери, выводы.
+
     Автор: Arena.ai Agent Mode. Лицензия: MIT.
     Перед запуском закройте все лишние программы: при CleanDriver адаптер пропадёт из системы
     до перезагрузки (или до установки нового драйвера).
@@ -81,7 +88,7 @@
 
 [CmdletBinding()]
 param(
-    [ValidateSet('Report', 'Tune', 'CleanDriver', 'Install', 'All', 'Restore', 'Monitor')]
+    [ValidateSet('Report', 'Tune', 'CleanDriver', 'Install', 'All', 'Restore', 'Monitor', 'Bench')]
     [string]$Action = 'Report',
 
     [string]$InfPath,
@@ -89,6 +96,8 @@ param(
     [int]$IntervalSec = 5,
 
     [int]$Minutes = 0,
+
+    [int]$Count = 30,
 
     [switch]$Force
 )
@@ -812,10 +821,114 @@ function Invoke-Monitor {
 }
 
 # ----------------------------------------------------------------------------
+# Bench: замер скорости линка и задержек
+# ----------------------------------------------------------------------------
+function Invoke-Bench {
+    param([int]$Count = 30)
+
+    Write-Rule 'BENCH: качество канала и задержки'
+
+    $na = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.PnPDeviceID -like "*$($script:DevPattern)*" }
+    if (-not $na) {
+        Write-Log 'Адаптер ASUS USB-AX56 не найден — вставлен ли он?' 'ERR'
+        return
+    }
+
+    Write-Log ("Интерфейс: {0} ({1})" -f $na.Name, $na.InterfaceDescription)
+    $link = "$($na.LinkSpeed)"
+    Write-Log ("Скорость линка (LinkSpeed): {0}" -f $link)
+    Write-Log 'Для AX1800 (2x2, 80 МГц) норма на 5 ГГц: 1201/1201 Мбит/с, реальные 500-700 Мбит/с.'
+
+    $signal = $null
+    try {
+        $wlan = & netsh.exe wlan show interfaces 2>$null
+        foreach ($line in $wlan) {
+            if ($line -match '^\s*SSID\s*:\s*(.+)$') { Write-Log ("SSID: {0}" -f $Matches[1].Trim()) }
+            if ($line -match '(\d{1,3})\s*%') { $signal = [int]$Matches[1] }
+            if ($line -match '(?i)(channel|канал)\s*:\s*(\d+)') { Write-Log ("Канал: {0}" -f $Matches[2]) }
+            if ($line -match '(?i)(radio type|тип радио)\s*:\s*(.+)$') { Write-Log ("Тип радио: {0}" -f $Matches[2].Trim()) }
+        }
+        if ($null -ne $signal) { Write-Log ("Уровень сигнала: {0}%" -f $signal) }
+    } catch {
+        Write-Log 'Не удалось прочитать состояние WLAN через netsh' 'WARN'
+    }
+
+    $gw = ''
+    try {
+        $rt = Get-NetRoute -InterfaceIndex $na.ifIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | Select-Object -First 1
+        if ($rt) { $gw = $rt.NextHop }
+    } catch { }
+    if (-not $gw) { Write-Log 'Шлюз по умолчанию не найден' 'WARN' }
+
+    function Measure-Ping {
+        param([string]$ComputerName, [int]$Count)
+        $raw = @(Test-Connection -ComputerName $ComputerName -Count $Count -Delay 1 -ErrorAction SilentlyContinue)
+        $times = @($raw | Where-Object { $null -ne $_.ResponseTime } | ForEach-Object { [int]$_.ResponseTime })
+        if ($times.Count -eq 0) { return $null }
+        $min = ($times | Measure-Object -Minimum).Minimum
+        $max = ($times | Measure-Object -Maximum).Maximum
+        $avg = [math]::Round((($times | Measure-Object -Average).Average), 1)
+        $loss = [math]::Round(100 * (1 - ($times.Count / [double]$Count)), 1)
+        $jit = 0.0
+        if ($times.Count -gt 1) {
+            $d = @()
+            for ($i = 1; $i -lt $times.Count; $i++) { $d += [math]::Abs($times[$i] - $times[$i - 1]) }
+            $jit = [math]::Round((($d | Measure-Object -Average).Average), 1)
+        }
+        return [pscustomobject]@{ Min = $min; Avg = $avg; Max = $max; Jitter = $jit; Loss = $loss; Sent = $Count; Recv = $times.Count }
+    }
+
+    Write-Log ("Замер задержек: по {0} пакетов, интервал 1 с (~{1} с на цель)…" -f $Count, $Count)
+
+    $gwStats = $null
+    if ($gw) {
+        $gwStats = Measure-Ping -ComputerName $gw -Count $Count
+        if ($gwStats) {
+            Write-Log ("  шлюз {0}: min {1} / avg {2} / max {3} мс, джиттер {4} мс, потери {5}%" -f $gw, $gwStats.Min, $gwStats.Avg, $gwStats.Max, $gwStats.Jitter, $gwStats.Loss)
+        } else {
+            Write-Log ("  шлюз {0}: нет ответа (ICMP заблокирован роутером?)" -f $gw) 'WARN'
+        }
+    }
+
+    $inetStats = Measure-Ping -ComputerName '1.1.1.1' -Count $Count
+    if ($inetStats) {
+        Write-Log ("  1.1.1.1: min {0} / avg {1} / max {2} мс, джиттер {3} мс, потери {4}%" -f $inetStats.Min, $inetStats.Avg, $inetStats.Max, $inetStats.Jitter, $inetStats.Loss)
+    } else {
+        Write-Log '  1.1.1.1: нет ответа (ICMP заблокирован провайдером?)' 'WARN'
+    }
+
+    Write-Rule 'Выводы'
+    $linkMbps = 0
+    if ($link -match '([0-9]+(?:[.,][0-9]+)?)\s*(Gbps|Гбит)' ) {
+        $linkMbps = [int]([double]($Matches[1] -replace ',', '.') * 1000)
+    } elseif ($link -match '([0-9]+(?:[.,][0-9]+)?)\s*(Mbps|Мбит)') {
+        $linkMbps = [int]([double]($Matches[1] -replace ',', '.'))
+    }
+    if ($linkMbps -gt 0 -and $linkMbps -lt 400) {
+        Write-Log ("Скорость линка {0} Мбит/с — это мало для 5 ГГц. Причины: 2,4 ГГц, узкий канал, слабый сигнал или USB 2.0-порт." -f $linkMbps) 'WARN'
+    }
+    if ($null -ne $signal -and $signal -lt 55) {
+        Write-Log ("Сигнал {0}% — слабо. Поднимите адаптер выше, уберите от корпуса и USB 3.0-портов, сократите расстояние до роутера." -f $signal) 'WARN'
+    }
+    if ($gwStats) {
+        if ($gwStats.Avg -gt 10) { Write-Log ("Пинг до роутера {0} мс — много (норма 1-3). Это радио/канал, а не интернет." -f $gwStats.Avg) 'WARN' }
+        else { Write-Log ("Пинг до роутера {0} мс — в норме." -f $gwStats.Avg) 'OK' }
+        if ($gwStats.Jitter -gt 8) { Write-Log ("Джиттер до роутера {0} мс — канал нестабилен: помехи, энергосбережение или перегрузка диапазона." -f $gwStats.Jitter) 'WARN' }
+        if ($gwStats.Loss -gt 1) { Write-Log ("Потери до роутера {0}% — плохой признак для радиоканала." -f $gwStats.Loss) 'ERR' }
+        if ($inetStats) {
+            $over = [math]::Round($inetStats.Avg - $gwStats.Avg, 1)
+            Write-Log ("Разница интернет-роутер: {0} мс — это вклад провайдера и внешней сети." -f $over)
+            if ($inetStats.Avg -gt 60) { Write-Log 'Пинг до 1.1.1.1 выше 60 мс — проверьте тариф/загрузку канала и QoS на роутере.' 'WARN' }
+        }
+    }
+    Write-Log 'Сравнивать «до/после» изменений в роутере лучше этим же режимом: -Action Bench -Count 60' 'STEP'
+}
+
+# ----------------------------------------------------------------------------
 # Точка входа
 # ----------------------------------------------------------------------------
 # --- Самоподъём прав: если нужен администратор и его нет, перезапускаемся через UAC ---
-if ($Action -ne 'Report' -and -not (Test-Administrator)) {
+if ($Action -ne 'Report' -and $Action -ne 'Bench' -and -not (Test-Administrator)) {
     Write-Host 'Нужны права администратора — перезапускаю сценарий с повышением прав (UAC)…' -ForegroundColor Yellow
     $cmdLine = '-NoProfile -ExecutionPolicy Bypass -NoExit -File "{0}" -Action {1}' -f $PSCommandPath, $Action
     if ($PSBoundParameters.ContainsKey('InfPath') -and -not [string]::IsNullOrWhiteSpace($InfPath)) {
@@ -824,6 +937,7 @@ if ($Action -ne 'Report' -and -not (Test-Administrator)) {
     if ($Action -eq 'Monitor') {
         $cmdLine += ' -IntervalSec {0} -Minutes {1}' -f $IntervalSec, $Minutes
     }
+    if ($Action -eq 'Bench') { $cmdLine += ' -Count {0}' -f $Count }
     if ($Force) { $cmdLine += ' -Force' }
     try {
         Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $cmdLine
@@ -848,6 +962,7 @@ switch ($Action) {
     'All'         { Invoke-CleanDriver; Invoke-Install; Invoke-Tune }
     'Restore'     { Invoke-Restore }
     'Monitor'     { Invoke-Monitor -IntervalSec $IntervalSec -Minutes $Minutes }
+    'Bench'       { Invoke-Bench -Count $Count }
 }
 
 Write-Host ''
