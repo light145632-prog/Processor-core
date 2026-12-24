@@ -81,6 +81,10 @@
     Версия 1.5 (2026-12-24):
       - добавлен режим Bench: скорость линка, сигнал, канал, пинг шлюза и 1.1.1.1, джиттер, потери, выводы.
 
+    Версия 1.6 (2026-12-24):
+      - Bench проверяет тип радио: предупреждает, если линк поднят как 802.11ac вместо 802.11ax;
+      - служебная строка про DRY-RUN больше не печатается в режимах Bench и Monitor.
+
     Автор: Arena.ai Agent Mode. Лицензия: MIT.
     Перед запуском закройте все лишние программы: при CleanDriver адаптер пропадёт из системы
     до перезагрузки (или до установки нового драйвера).
@@ -840,13 +844,17 @@ function Invoke-Bench {
     Write-Log 'Для AX1800 (2x2, 80 МГц) норма на 5 ГГц: 1201/1201 Мбит/с, реальные 500-700 Мбит/с.'
 
     $signal = $null
+    $radio = ''
     try {
         $wlan = & netsh.exe wlan show interfaces 2>$null
         foreach ($line in $wlan) {
             if ($line -match '^\s*SSID\s*:\s*(.+)$') { Write-Log ("SSID: {0}" -f $Matches[1].Trim()) }
             if ($line -match '(\d{1,3})\s*%') { $signal = [int]$Matches[1] }
             if ($line -match '(?i)(channel|канал)\s*:\s*(\d+)') { Write-Log ("Канал: {0}" -f $Matches[2]) }
-            if ($line -match '(?i)(radio type|тип радио)\s*:\s*(.+)$') { Write-Log ("Тип радио: {0}" -f $Matches[2].Trim()) }
+            if ($line -match '(?i)(radio type|тип радио)\s*:\s*(.+)$') {
+                $radio = $Matches[2].Trim()
+                Write-Log ("Тип радио: {0}" -f $radio)
+            }
         }
         if ($null -ne $signal) { Write-Log ("Уровень сигнала: {0}%" -f $signal) }
     } catch {
@@ -904,6 +912,13 @@ function Invoke-Bench {
     } elseif ($link -match '([0-9]+(?:[.,][0-9]+)?)\s*(Mbps|Мбит)') {
         $linkMbps = [int]([double]($Matches[1] -replace ',', '.'))
     }
+    if ($radio -and $radio -notmatch '(?i)ax') {
+        Write-Log ("Линк поднят как {0}, а не 802.11ax — Wi-Fi 6 не используется: ~866 вместо 1201 Мбит/с PHY на 5 ГГц." -f $radio) 'WARN'
+        Write-Log 'Проверьте: 1) на роутере включён режим Wi-Fi 6/802.11ax для 5 ГГц (не "только 802.11ac"/"совместимость");' 'WARN'
+        Write-Log '           2) вы подключены именно к своему Wi-Fi 7 роутеру, а не к репитеру или соседней точке доступа.' 'WARN'
+    } elseif ($radio) {
+        Write-Log ("Тип радио {0} — Wi-Fi 6 работает, потолок линка 1201 Мбит/с." -f $radio) 'OK'
+    }
     if ($linkMbps -gt 0 -and $linkMbps -lt 400) {
         Write-Log ("Скорость линка {0} Мбит/с — это мало для 5 ГГц. Причины: 2,4 ГГц, узкий канал, слабый сигнал или USB 2.0-порт." -f $linkMbps) 'WARN'
     }
@@ -950,7 +965,7 @@ if ($Action -ne 'Report' -and $Action -ne 'Bench' -and -not (Test-Administrator)
 
 Write-Rule ("ASUS USB-AX56 Fix. Режим: {0}" -f $Action)
 Write-Log ("Лог: {0}" -f $script:LogFile)
-if (-not $Force -and $Action -ne 'Report') {
+if (-not $Force -and $Action -ne 'Report' -and $Action -ne 'Bench' -and $Action -ne 'Monitor') {
     Write-Log 'Режим DRY-RUN: изменения не применяются. Добавьте -Force для реального выполнения.' 'WARN'
 }
 
