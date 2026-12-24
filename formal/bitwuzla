@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Командная строка для Bitwuzla.
+
+В PyPI есть только Python-модуль решателя, а yosys-smtbmc запускает программу
+`bitwuzla` и говорит с ней через stdin/stdout. Этот файл её заменяет.
+"""
+import ctypes
+import sys
+
+import bitwuzla as bz
+
+libc = ctypes.CDLL(None)
+tm = bz.TermManager()
+opts = bz.Options()
+opts.set(bz.Option.PRODUCE_MODELS, True)
+parser = bz.Parser(tm, opts, "smt2")
+
+
+def depth(line):
+    """Насколько строка меняет вложенность скобок (комментарии, |имена| и "строки" не в счёт)."""
+    d, quote = 0, None
+    for c in line:
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in '|"':
+            quote = c
+        elif c == ";":
+            break
+        elif c == "(":
+            d += 1
+        elif c == ")":
+            d -= 1
+    return d
+
+
+buf, level = [], 0
+for line in sys.stdin:
+    buf.append(line)
+    level += depth(line)
+    if level > 0:
+        continue
+    text = "".join(buf)
+    buf, level = [], 0
+    if not text.strip():
+        continue
+    if text.strip() == "(exit)":
+        break
+    parser.parse(text, False, False)
+    libc.fflush(None)
+    sys.stdout.flush()
