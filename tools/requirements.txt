@@ -1,0 +1,5 @@
+# Verilator ставится отдельно, в Makefile: ему не нужна его зависимость systemc
+ziglang==0.17.1
+yowasp-yosys==0.72.0.0.post1310
+yowasp-nextpnr-ecp5==0.11.1.0.post826
+bitwuzla==0.11.1
