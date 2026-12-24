@@ -67,6 +67,10 @@
     Версия 1.2 (2026-12-24):
       - самоподъём прав перенесён внутрь сценария (Start.cmd больше не ломался на пустых аргументах).
 
+    Версия 1.3 (2026-12-24):
+      - если журнал System не читается (нет прав), отчёт больше не пишет "событий нет", а честно сообщает
+        "раздел не проверен" и печатает текст ошибки.
+
     Автор: Arena.ai Agent Mode. Лицензия: MIT.
     Перед запуском закройте все лишние программы: при CleanDriver адаптер пропадёт из системы
     до перезагрузки (или до установки нового драйвера).
@@ -290,13 +294,19 @@ function Invoke-Report {
     Write-Rule 'События Kernel-PnP по этому устройству (за 400 дней)'
     $events = @()
     $days = 400
+    $readOk = $false
+    $readErr = ''
     try {
         $all = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = @(400, 411, 442, 443); StartTime = (Get-Date).AddDays(-$days) } -ErrorAction Stop)
         $events = @($all | Where-Object { $_.Message -match [regex]::Escape($script:DevPattern) })
+        $readOk = $true
     } catch {
-        Write-Log 'Не удалось прочитать журнал System (нужны права администратора).' 'WARN'
+        $readErr = $_.Exception.Message
     }
-    if ($events.Count -eq 0) {
+    if (-not $readOk) {
+        Write-Log ("Не удалось прочитать журнал System: {0}" -f $readErr) 'WARN'
+        Write-Log 'Раздел НЕ проверен. Запустите отчёт из терминала администратора (или пришлите лог, снятый с правами админа).' 'WARN'
+    } elseif ($events.Count -eq 0) {
         Write-Log ("За {0} дней событий по этому устройству нет — сбоев 'драйвер не стартовал' давно не было." -f $days) 'OK'
         Write-Log 'Текущий симптом ловится так: -Action Monitor (пишет CSV с отметками обрывов).'
     } else {
