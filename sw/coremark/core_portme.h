@@ -1,4 +1,4 @@
-// Привязка CoreMark к стенду Tandem. Сам CoreMark скачивается отдельно (make deps).
+// Привязка CoreMark к стенду Tandem. Сам CoreMark скачивается отдельно (make setup).
 #ifndef CORE_PORTME_H
 #define CORE_PORTME_H
 #include "tandem.h"

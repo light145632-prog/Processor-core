@@ -56,7 +56,8 @@ demo: $(SIM) build/demo.elf ## запустить демонстрационну
 	@$(SIM) build/demo.elf --stats
 
 coremark: $(SIM) build/coremark.elf ## измерить скорость тестом CoreMark
-	@$(SIM) build/coremark.elf --stats
+	@set -o pipefail; $(SIM) build/coremark.elf --stats | tee build/coremark.log
+	@grep -q "Correct operation validated" build/coremark.log || { echo "CoreMark посчитан неверно"; exit 1; }
 
 # ---- Проверка ----------------------------------------------------------------------------
 # Исключены тесты необязательных блоков, которых в ядре нет:

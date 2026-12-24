@@ -1,0 +1,53 @@
+name: Проверка
+
+# Быстрые проверки идут на каждый PR, долгие - после слияния в main и вручную
+# (вкладка Actions, кнопка Run workflow).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quick:
+    name: Быстрая
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: make setup
+      - run: make lint
+      - run: make demo
+      - run: make coremark
+      - run: make test-isa
+      - run: make test-random N=500
+
+  long:
+    name: Долгая (${{ matrix.target }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [formal, test-gates, synth]
+    steps:
+      - uses: actions/checkout@v7
+      - run: make setup
+      - run: make ${{ matrix.target }}
+      - name: Сохранить журналы при ошибке
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: журналы-${{ matrix.target }}
+          path: |
+            build/formal/*.log
+            build/formal/*/engine_0/trace*.vcd
+            build/gates/*.log
+            build/synth/*.log
