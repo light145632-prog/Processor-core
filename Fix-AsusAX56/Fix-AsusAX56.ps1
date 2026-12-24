@@ -35,7 +35,7 @@
     Только для Monitor: интервал опроса в секундах (по умолчанию 5).
 
 .PARAMETER Count
-    Только для Bench: сколько пакетов пинговать на каждую цель (по умолчанию 30).
+    Только для Bench: сколько пакетов пинговать на каждую цель (по умолчанию 100, интервал 20 мс — весь тест ~10 секунд).
 
 .PARAMETER Minutes
     Только для Monitor: остановиться через N минут (0 = работать до Ctrl+C).
@@ -85,6 +85,9 @@
       - Bench проверяет тип радио: предупреждает, если линк поднят как 802.11ac вместо 802.11ax;
       - служебная строка про DRY-RUN больше не печатается в режимах Bench и Monitor.
 
+    Версия 1.7 (2026-12-25):
+      - Bench стал быстрым: замер через .NET Ping с интервалом 20 мс вместо 1 с (100 пакетов ~10 секунд).
+
     Автор: Arena.ai Agent Mode. Лицензия: MIT.
     Перед запуском закройте все лишние программы: при CleanDriver адаптер пропадёт из системы
     до перезагрузки (или до установки нового драйвера).
@@ -101,7 +104,7 @@ param(
 
     [int]$Minutes = 0,
 
-    [int]$Count = 30,
+    [int]$Count = 100,
 
     [switch]$Force
 )
@@ -869,14 +872,28 @@ function Invoke-Bench {
     if (-not $gw) { Write-Log 'Шлюз по умолчанию не найден' 'WARN' }
 
     function Measure-Ping {
-        param([string]$ComputerName, [int]$Count)
-        $raw = @(Test-Connection -ComputerName $ComputerName -Count $Count -Delay 1 -ErrorAction SilentlyContinue)
-        $times = @($raw | Where-Object { $null -ne $_.ResponseTime } | ForEach-Object { [int]$_.ResponseTime })
+        param([string]$ComputerName, [int]$Count, [int]$IntervalMs = 20)
+        # Быстрый замер через .NET Ping: интервал 20 мс вместо 1 с у Test-Connection
+        $times = @()
+        $timeouts = 0
+        $pinger = New-Object System.Net.NetworkInformation.Ping
+        $buf = New-Object byte[] 32
+        for ($n = 0; $n -lt $Count; $n++) {
+            try {
+                $reply = $pinger.Send($ComputerName, 2000, $buf)
+                if ($reply -and $reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                    $times += [int]$reply.RoundtripTime
+                } else { $timeouts++ }
+            } catch { $timeouts++ }
+            if ($IntervalMs -gt 0) { Start-Sleep -Milliseconds $IntervalMs }
+        }
+        $pinger.Dispose()
         if ($times.Count -eq 0) { return $null }
         $min = ($times | Measure-Object -Minimum).Minimum
         $max = ($times | Measure-Object -Maximum).Maximum
         $avg = [math]::Round((($times | Measure-Object -Average).Average), 1)
-        $loss = [math]::Round(100 * (1 - ($times.Count / [double]$Count)), 1)
+        $loss = [math]::Round(100 * (($timeouts + ($Count - $times.Count - $timeouts)) / [double]$Count), 1)
+        if ($loss -lt 0) { $loss = 0 }
         $jit = 0.0
         if ($times.Count -gt 1) {
             $d = @()
@@ -886,7 +903,7 @@ function Invoke-Bench {
         return [pscustomobject]@{ Min = $min; Avg = $avg; Max = $max; Jitter = $jit; Loss = $loss; Sent = $Count; Recv = $times.Count }
     }
 
-    Write-Log ("Замер задержек: по {0} пакетов, интервал 1 с (~{1} с на цель)…" -f $Count, $Count)
+    Write-Log ("Замер задержек: по {0} пакетов, интервал 20 мс (~{1} с на цель)…" -f $Count, [math]::Round($Count * 0.02, 0))
 
     $gwStats = $null
     if ($gw) {
@@ -926,7 +943,7 @@ function Invoke-Bench {
         Write-Log ("Сигнал {0}% — слабо. Поднимите адаптер выше, уберите от корпуса и USB 3.0-портов, сократите расстояние до роутера." -f $signal) 'WARN'
     }
     if ($gwStats) {
-        if ($gwStats.Avg -gt 10) { Write-Log ("Пинг до роутера {0} мс — много (норма 1-3). Это радио/канал, а не интернет." -f $gwStats.Avg) 'WARN' }
+        if ($gwStats.Avg -gt 5) { Write-Log ("Пинг до роутера {0} мс — много (норма 1-3 при 5 ГГц и сигнале >70%). Это радио/канал, а не интернет." -f $gwStats.Avg) 'WARN' }
         else { Write-Log ("Пинг до роутера {0} мс — в норме." -f $gwStats.Avg) 'OK' }
         if ($gwStats.Jitter -gt 8) { Write-Log ("Джиттер до роутера {0} мс — канал нестабилен: помехи, энергосбережение или перегрузка диапазона." -f $gwStats.Jitter) 'WARN' }
         if ($gwStats.Loss -gt 1) { Write-Log ("Потери до роутера {0}% — плохой признак для радиоканала." -f $gwStats.Loss) 'ERR' }
