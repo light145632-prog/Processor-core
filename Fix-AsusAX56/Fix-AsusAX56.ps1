@@ -71,6 +71,9 @@
       - если журнал System не читается (нет прав), отчёт больше не пишет "событий нет", а честно сообщает
         "раздел не проверен" и печатает текст ошибки.
 
+    Версия 1.4 (2026-12-24):
+      - если Get-WinEvent -FilterHashtable падает, журнал читается запасным способом (перебор событий).
+
     Автор: Arena.ai Agent Mode. Лицензия: MIT.
     Перед запуском закройте все лишние программы: при CleanDriver адаптер пропадёт из системы
     до перезагрузки (или до установки нового драйвера).
@@ -302,6 +305,20 @@ function Invoke-Report {
         $readOk = $true
     } catch {
         $readErr = $_.Exception.Message
+        # Запасной путь: FilterHashtable на части сборок Windows капризничает —
+        # читаем журнал перебором и фильтруем сами.
+        try {
+            $all = @(Get-WinEvent -LogName 'System' -MaxEvents 20000 -ErrorAction Stop)
+            $events = @($all | Where-Object {
+                ($_.Id -eq 400 -or $_.Id -eq 411 -or $_.Id -eq 442 -or $_.Id -eq 443) -and
+                $_.TimeCreated -gt (Get-Date).AddDays(-$days) -and
+                $_.Message -match [regex]::Escape($script:DevPattern)
+            })
+            $readOk = $true
+            Write-Log 'Журнал прочитан запасным способом (перебор последних 20000 событий).' 'WARN'
+        } catch {
+            $readErr = $readErr + ' || ' + $_.Exception.Message
+        }
     }
     if (-not $readOk) {
         Write-Log ("Не удалось прочитать журнал System: {0}" -f $readErr) 'WARN'
